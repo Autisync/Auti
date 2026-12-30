@@ -122,7 +122,7 @@ async function retention() {
         return;
       }
       const a = await autoSendOutreach(db, crmClient());
-      if (!a.skipped) console.log(`outreach autosend: sent=${a.sent} replied=${a.replied} bad_email=${a.bad_email} failed=${a.failed}`);
+      if (!a.skipped) console.log(`outreach autosend: sent=${a.sent} replied=${a.replied} bad_email=${a.bad_email} failed=${a.failed}${a.held ? ` held_for_holiday=${a.held}` : ''}`);
     } catch (err) { console.error(`outreach autosend skipped: ${err.message}`); }
   }
 }
