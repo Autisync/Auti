@@ -166,11 +166,12 @@ await check('answers in the CRM inbox stop the sequence, move the lead and get o
     [ID(5)]: thread(5, [{ direction: 'outbound', content: 'touch 1', at: ago(48) }, { direction: 'inbound', content: 'Can we talk?', at: ago(8) }, { direction: 'outbound', content: 'Owner answered in the CRM', at: ago(7) }]),
     [ID(6)]: thread(6, [{ direction: 'outbound', content: 'touch 1', at: ago(48) }]),
   });
-  const year = new Date().getUTCFullYear() + 1;
+  // A date well inside the 365 days a named date may be ahead, whatever day the tests run.
+  const laterDay = new Date(Date.now() + 200 * 864e5).toISOString().slice(0, 10);
   const seen = [];
   const out = await readReplies({ db, crm: fake, bookingLink: 'https://book.example/call', brain: brain({ replies: [
     { client: 'Yes Lda', intent: 'interested', summary: 'Asked the price.', subject: 'Re: Bookings at Yes Lda', variants: three('Yes Lda', ' with two options') },
-    { client: 'Later Lda', intent: 'not_now', summary: 'After the summer.', later: `${year}-09-01`, variants: three('Later Lda') },
+    { client: 'Later Lda', intent: 'not_now', summary: 'After the summer.', later: laterDay, variants: three('Later Lda') },
     { client: 'Stop Lda', intent: 'unsubscribe', summary: 'Asked to be removed.' },
     { client: 'Away Lda', intent: 'auto_reply', summary: 'Out of office.' },
     { client: 'Handled Lda', intent: 'interested', summary: 'Wants to talk.', variants: three('Handled Lda') },
@@ -195,7 +196,7 @@ await check('answers in the CRM inbox stop the sequence, move the lead and get o
   // Not now: nurture until the date they gave, with a short answer drafted.
   c = await row(later);
   assert.equal(c.stage, 'nurture');
-  assert.equal(c.in_days, (await db.query(`SELECT ($1::date - current_date)::int AS d`, [`${year}-09-01`])).rows[0].d);
+  assert.equal(c.in_days, (await db.query(`SELECT ($1::date - current_date)::int AS d`, [laterDay])).rows[0].d);
   // Stop: lost, nothing drafted, nothing waiting.
   c = await row(stop);
   assert.deepEqual([c.stage, c.status], ['lost', 'lost']);
@@ -366,15 +367,15 @@ await check('the leads agent records its angle and hears which angles got answer
 
 await check('"not now, until this date" lands on that date whatever the hour of the run', async () => {
   const day = new Date().toISOString().slice(0, 10);
-  const year = new Date().getUTCFullYear() + 1;
-  const want = (await db.query(`SELECT ($1::date - current_date)::int AS d`, [`${year}-03-15`])).rows[0].d;
+  const later = new Date(Date.now() + 75 * 864e5).toISOString().slice(0, 10);
+  const want = (await db.query(`SELECT ($1::date - current_date)::int AS d`, [later])).rows[0].d;
   // The same answer read just after midnight and just before it: before the fix the early run added a day.
   for (const [n, hour] of [[41, '00:20'], [42, '11:59'], [43, '23:40']]) {
     const name = `Hour ${n} Lda`;
     const id = await contacted(name, ID(n));
     const fake = inbox({ [ID(n)]: { id: ID(140 + n), channel: 'email', messages: [{ direction: 'outbound', content: 'touch 1', at: ago(48) }, { direction: 'inbound', content: 'Try me in March.', at: ago(2) }] } });
     await readReplies({ db, crm: fake, now: new Date(`${day}T${hour}:00Z`), brain: brain({ replies: [
-      { client: name, intent: 'not_now', summary: 'In March.', later: `${year}-03-15`, variants: three(name) },
+      { client: name, intent: 'not_now', summary: 'In March.', later: later, variants: three(name) },
     ] }) });
     const c = await row(id);
     assert.deepEqual([hour, c.stage, c.in_days], [hour, 'nurture', want]);
