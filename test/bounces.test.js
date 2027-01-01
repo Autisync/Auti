@@ -6,6 +6,8 @@ import { PGlite } from '@electric-sql/pglite';
 import { migrate } from '../src/migrate.js';
 
 let passed = 0;
+// A working day with no holiday in any market (Thursday 29 October 2026): cold email is held on holidays.
+const WORKDAY = new Date('2026-10-29T12:00:00Z');
 const check = async (name, fn) => { await fn(); passed++; console.log(`ok - ${name}`); };
 
 const db = new PGlite();
@@ -221,14 +223,14 @@ await check('autosend pauses itself at three bounces and 3% of the emails since 
   await bounced(); await bounced();
   const first = await queued('Fresh Lead Ltd');
   let f = sender();
-  let out = await outreach.autoSendOutreach(db, f);
+  let out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.equal(out.sent, 1, JSON.stringify(out));                         // two bounces: still sending
   assert.deepEqual(emailed(f), [`/clients/${first.crmId}/email`]);
 
   await bounced();
   const waiting = await queued('Waiting Lead Ltd');
   f = sender();
-  out = await outreach.autoSendOutreach(db, f);
+  out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.deepEqual([out.skipped, out.paused, out.bounced], ['paused', true, 3]);
   assert.deepEqual(emailed(f), []);                                       // nothing sent once paused
   assert.deepEqual(await autosend(), { enabled: false, updated_by: 'auti' });
@@ -242,7 +244,7 @@ await check('autosend pauses itself at three bounces and 3% of the emails since 
   // The owner switches it back on: the count starts again from then.
   await db.query(`UPDATE coordinator_config SET enabled = true, updated_by = 'owner' WHERE key = 'outreach_autosend'`);
   f = sender();
-  out = await outreach.autoSendOutreach(db, f);
+  out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.equal(out.sent, 1, JSON.stringify(out));
   assert.deepEqual(emailed(f), [`/clients/${waiting.crmId}/email`]);
   assert.equal((await B.bounceStats(db)).paused, null);
@@ -264,7 +266,7 @@ await check('three bounces among many emails do not pause it; one notice that ou
   assert.equal(await B.recordBounce(db, { client: null, notice: { kind: 'address', code: '5.1.1' }, crmMessageId: 'nobody-1', at: new Date() }), null);
   const q = await queued('Held Back Ltd');
   const f = sender();
-  const out = await outreach.autoSendOutreach(db, f);
+  const out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.deepEqual([out.paused, out.blocked], [true, 1]);
   assert.deepEqual(emailed(f), []);
   assert.match((await B.bounceStats(db)).paused.why, /held back \(5\.7\.233\): a sending limit, our reputation or our email authentication/);
@@ -289,7 +291,7 @@ await check('an address that bounced is refused by the email check, autosend and
   await db.query(`INSERT INTO follow_up (client_id, channel, subject, body, created_by_agent, step) VALUES ($1, 'email', 'Again', 'touch 2 again', 'outreach', 2)`, [one.a]);
   await db.query(`UPDATE coordinator_config SET enabled = true, updated_by = 'owner' WHERE key = 'outreach_autosend'`);
   const f = sender({ [ID(1)]: 'info@lead1.example' });
-  const out = await outreach.autoSendOutreach(db, f);
+  const out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.deepEqual([out.sent, out.bad_email], [0, 1], JSON.stringify(out));
   assert.deepEqual(emailed(f), []);
   assert.equal((await row(one.a)).outreach_ended, 'bad_email');
