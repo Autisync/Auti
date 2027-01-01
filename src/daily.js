@@ -26,6 +26,7 @@ export async function dailyNumbers(db, now = new Date()) {
               SELECT model, input_tokens, output_tokens, web_searches, created_at
                 FROM agent_usage WHERE created_at > $1::timestamptz - interval '30 days'`, [now.toISOString()]).then((r) => r.rows),
   ]);
+  const funnel = await funnelNumbers(db, now);
   const spend = (ms) => usage.filter((r) => now - new Date(r.at) <= ms)
     .reduce((s, r) => s + (cost(r.model, Number(r.input), Number(r.output), Number(r.searches)) || 0), 0);
   const b = brief.brief || null;
@@ -36,7 +37,31 @@ export async function dailyNumbers(db, now = new Date()) {
     waiting: { plans: waiting.plans || 0, drafts: waiting.drafts || 0, crm_changes: waiting.crm_changes || 0 },
     leads: { found: leads.found || 0, strong: leads.strong || 0, waiting: leads.waiting || 0 },
     ai_spend_usd: { day: Math.round(spend(DAY) * 100) / 100, month: Math.round(spend(30 * DAY) * 100) / 100 },
+    funnel: { ...funnel, cost_per_win_usd: funnel.won_30d ? Math.round((spend(30 * DAY) / funnel.won_30d) * 100) / 100 : null },
   };
+}
+
+/**
+ * The lead funnel for the last 7 days: cold emails sent, and leads that reached each stage (src/pipeline.js), plus
+ * wins in 30 days for the cost per win. Zeros before migration 023, which brings the stages.
+ */
+export async function funnelNumbers(db, now = new Date()) {
+  const zero = { sent: 0, replied: 0, booked: 0, proposal: 0, won: 0, won_30d: 0 };
+  try {
+    const r = (await db.query(`
+      SELECT (SELECT count(*) FROM follow_up WHERE status = 'sent' AND created_by_agent = 'outreach'
+                AND decided_at > $1::timestamptz - interval '7 days')::int AS sent,
+             count(DISTINCT client_id) FILTER (WHERE stage = 'replied' AND at > $1::timestamptz - interval '7 days')::int AS replied,
+             count(DISTINCT client_id) FILTER (WHERE stage = 'booked' AND at > $1::timestamptz - interval '7 days')::int AS booked,
+             count(DISTINCT client_id) FILTER (WHERE stage = 'proposal' AND at > $1::timestamptz - interval '7 days')::int AS proposal,
+             count(DISTINCT client_id) FILTER (WHERE stage = 'won' AND at > $1::timestamptz - interval '7 days')::int AS won,
+             count(DISTINCT client_id) FILTER (WHERE stage = 'won')::int AS won_30d
+        FROM lead_stage_event WHERE at > $1::timestamptz - interval '30 days'`, [now.toISOString()])).rows[0];
+    return { ...zero, ...r };
+  } catch (err) {
+    if (err.code === '42P01' || err.code === '42703') return zero;
+    throw err;
+  }
 }
 
 /** The message, short enough to read on a phone. crm (the snapshot) and ads (GET /ads?days=1) are optional. */
@@ -65,6 +90,11 @@ export function dailyText(n, { crm = null, ads = null, now = new Date(), timezon
     const t = ads.totals;
     const cpl = t.cpl != null ? `, ${money(t.cpl, ads.currency)} a lead` : '';
     lines.push(`Ads yesterday: ${money(t.spend, ads.currency)} spent, ${plural(Number(t.leads) || 0, 'lead')}${cpl}.`);
+  }
+  const f = n.funnel;
+  if (f) {
+    const win = f.cost_per_win_usd != null ? ` AI cost per win (30 days): $${f.cost_per_win_usd.toFixed(2)}.` : '';
+    lines.push(`Last 7 days: ${plural(f.sent, 'cold email')} sent, ${f.replied} replied, ${plural(f.booked, 'call')} booked, ${plural(f.proposal, 'proposal')}, ${plural(f.won, 'win')}.${win}`);
   }
   lines.push(`AI spend: $${n.ai_spend_usd.day.toFixed(2)} in the last day, $${n.ai_spend_usd.month.toFixed(2)} in the last 30 days.`);
   lines.push('', 'Details on the Auti dashboard.');

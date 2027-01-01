@@ -214,7 +214,7 @@ await check('autoSendOutreach never emails an address that cannot take mail: the
     cards: { [ID(21)]: { company_name: 'Good Mail Ltd', email: 'hi@mx-ok.fixture' }, [ID(22)]: { company_name: 'Dead Mail Ltd', email: 'hi@nothing.fixture' }, [ID(23)]: { company_name: 'Bounced Ltd', email: 'hi@mx-ok.fixture' } },
     emailCheck: { [ID(23)]: { valid: false, reason: 'hard bounce last week' } },
   });
-  const out = await outreach.autoSendOutreach(db, f, { resolver: fakeResolver() });
+  const out = await outreach.autoSendOutreach(db, f, { resolver: fakeResolver(), now: new Date("2026-10-29T12:00:00Z") });
   assert.deepEqual([out.sent, out.bad_email, out.failed], [1, 2, 0], JSON.stringify(out));
   assert.deepEqual(posted(f).map((c) => c.path), [`/clients/${ID(21)}/email`]);
   for (const x of [dead, crmSays]) {

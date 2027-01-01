@@ -13,6 +13,8 @@ const crm = await import('../src/crm.js');
 const outreach = await import('../src/outreach.js');
 
 const ID = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+// A working day with no holiday in any market (Thursday 29 October 2026), for the cold-email tests.
+const WORKDAY = new Date('2026-10-29T12:00:00Z');
 
 // A CRM that records what it was asked. conversations: what the inbox holds, per client id.
 let made = 100;     // CRM ids stay unique across fakes, as they do in the CRM
@@ -134,6 +136,46 @@ await check('leads with a business email go into the CRM as prospects, paced; th
   assert.ok(cl.every((c) => c.crm_id && c.outreach_step === 1));
 });
 
+await check('leads without an email never take the places of newer leads that have one', async () => {
+  for (let i = 0; i < 21; i++) {
+    await db.query(`INSERT INTO lead (company, market, services, fit, signals, sources, contact_route) VALUES ($1, 'uk', '{website}', 5, 'no site', '{https://x.example}', 'phone only')`, [`Phone Only ${i}`]);
+  }
+  await db.query(`INSERT INTO lead (company, market, services, fit, signals, sources, contact_route) VALUES ('Has Email Ltd', 'uk', '{website}', 2, 'old site', '{https://x.example}', 'hello@has-email.example')`);
+  const out = await outreach.leadsToCrm(db, fakeCrm(), { max: 20, checkEmail: async (email) => ({ email, valid: true, reason: 'test' }) });
+  assert.ok(out.added >= 1, JSON.stringify(out));   // also Lead 4, which the first fake CRM refused
+  assert.ok(out.no_email >= 21, JSON.stringify(out));
+  assert.equal((await db.query(`SELECT status FROM lead WHERE company = 'Has Email Ltd'`)).rows[0].status, 'in_crm');
+  await db.query(`UPDATE lead SET status = 'dropped' WHERE company LIKE 'Phone Only %'`).catch(() => db.query(`DELETE FROM lead WHERE company LIKE 'Phone Only %'`));
+});
+
+await check('no cold email on public holidays or between 24 December and 1 January', async () => {
+  const { quietDay, holidays, easter } = await import('../src/holidays.js');
+  assert.deepEqual(easter(2026), [4, 5]);
+  assert.deepEqual(easter(2027), [3, 28]);
+  assert.equal(quietDay('uk', new Date('2026-12-25T12:00:00Z')), true);
+  assert.equal(quietDay('portugal', new Date('2026-12-29T12:00:00Z')), true);
+  assert.equal(quietDay('angola', new Date('2027-01-01T12:00:00Z')), true);
+  assert.equal(quietDay('uk', new Date('2027-01-04T12:00:00Z')), false);
+  assert.equal(quietDay('uk', new Date('2026-10-29T12:00:00Z')), false);
+  // England and Wales 2026: Good Friday 3 Apr, Easter Monday 6 Apr, 4 May, 25 May, 31 Aug, 26 Dec is a Saturday so 28 Dec.
+  const uk = holidays('uk', 2026);
+  for (const d of ['2026-04-03', '2026-04-06', '2026-05-04', '2026-05-25', '2026-08-31', '2026-12-28']) assert.ok(uk.has(d), d);
+  assert.equal(quietDay('uk', new Date('2027-05-31T12:00:00Z')), true);       // spring bank holiday 2027
+  assert.equal(quietDay('portugal', new Date('2026-06-10T12:00:00Z')), true);
+  assert.equal(quietDay('portugal', new Date('2026-06-04T12:00:00Z')), true);  // Corpus Christi 2026
+  assert.equal(quietDay('uk', new Date('2026-06-10T12:00:00Z')), false);
+  // A UK lead's touch waits on a UK holiday and goes out the next working day.
+  await db.query(`UPDATE coordinator_config SET value = '2 a day', enabled = true WHERE key = 'outreach_per_day'`);
+  await db.query(`UPDATE coordinator_config SET enabled = true WHERE key = 'outreach_autosend'`);
+  const c = (await db.query(`INSERT INTO clients (name, market, status, crm_id, outreach_step, next_contact_due) VALUES ('Holiday Ltd', 'uk', 'lead', $1, 1, current_date) RETURNING id`, [ID(990)])).rows[0].id;
+  await db.query(`INSERT INTO follow_up (client_id, channel, subject, body, created_by_agent, step) VALUES ($1, 'email', 'Hello', 'Hi. If it isn''t for you, just reply no.', 'outreach', 1)`, [c]);
+  const held = await outreach.autoSendOutreach(db, fakeCrm(), { now: new Date('2026-08-31T12:00:00Z') });
+  assert.ok(held.held >= 1, JSON.stringify(held));
+  assert.equal((await db.query(`SELECT status FROM follow_up WHERE client_id = $1`, [c])).rows[0].status, 'awaiting_approval');
+  await db.query(`UPDATE follow_up SET status = 'dropped' WHERE client_id = $1`, [c]).catch(() => db.query(`DELETE FROM follow_up WHERE client_id = $1`, [c]));
+  await db.query(`UPDATE coordinator_config SET enabled = false WHERE key = 'outreach_autosend'`);
+});
+
 await check('outreach emails send themselves only when switched on, never after a reply, and move the sequence on', async () => {
   const mk = async (name, crmId) => {
     const c = (await db.query(
@@ -151,7 +193,7 @@ await check('outreach emails send themselves only when switched on, never after 
   await db.query(`UPDATE coordinator_config SET enabled = true WHERE key = 'outreach_autosend'`);
 
   const f = fakeCrm({ conversations: { [ID(702)]: { id: ID(800), at: new Date().toISOString(), messages: [{ direction: 'inbound', created_at: new Date().toISOString() }] } } });
-  const out = await outreach.autoSendOutreach(db, f);
+  const out = await outreach.autoSendOutreach(db, f, { now: WORKDAY });
   assert.deepEqual([out.sent, out.replied, out.failed], [1, 1, 0]);
   assert.ok(f.calls.some((c) => c.path === `/clients/${ID(701)}/email`));
   assert.ok(!f.calls.some((c) => c.path === `/clients/${ID(702)}/email`));
@@ -223,9 +265,9 @@ await check('cold emails go out in office hours only, at most five a day per new
   }
   const sentAlready = Number((await db.query(`SELECT count(*)::int AS n FROM follow_up WHERE sent_via = 'auto' AND decided_at >= date_trunc('day', now())`)).rows[0].n);
   assert.ok(sentAlready < 5, 'the test starts under the cap');
-  const out = await outreach.autoSendOutreach(db, fakeCrm());
+  const out = await outreach.autoSendOutreach(db, fakeCrm(), { now: WORKDAY });
   assert.equal(out.sent, 5 - sentAlready);
-  assert.match((await outreach.autoSendOutreach(db, fakeCrm())).skipped, /already sent/);
+  assert.match((await outreach.autoSendOutreach(db, fakeCrm(), { now: WORKDAY })).skipped, /already sent/);
   const waiting = (await db.query(`SELECT count(*)::int AS n FROM follow_up f JOIN clients c ON c.id = f.client_id WHERE c.name LIKE 'Capped %' AND f.status = 'awaiting_approval'`)).rows[0].n;
   assert.equal(waiting, 6 - (5 - sentAlready));                 // the rest wait for tomorrow, or for the owner
   assert.equal(outreach.AUTOSEND_MAX, 50);

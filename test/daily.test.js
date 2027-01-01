@@ -46,6 +46,19 @@ await check('with nothing waiting and no CRM, the text still reads well', async 
   assert.ok(!/Ads yesterday|undefined|null/.test(t), t);
 });
 
+await check('the report carries the lead funnel for the last 7 days and the AI cost per win', async () => {
+  const c = (await db.query(`INSERT INTO clients (name, market, status) VALUES ('Funnel Ltd', 'uk', 'lead') RETURNING id`)).rows[0].id;
+  await db.query(`INSERT INTO follow_up (client_id, channel, subject, body, created_by_agent, status, decided_at) VALUES ($1, 'email', 'Hi', 'Hi', 'outreach', 'sent', now()), ($1, 'email', 'Hi', 'Hi', 'outreach', 'sent', now() - interval '9 days')`, [c]);
+  await db.query(`INSERT INTO lead_stage_event (client_id, stage, source, at) VALUES ($1, 'replied', 'auti', now()), ($1, 'booked', 'owner', now()), ($1, 'won', 'owner', now() - interval '12 days')`, [c]);
+  const n = await dailyNumbers(db, now);
+  assert.deepEqual([n.funnel.sent, n.funnel.replied, n.funnel.booked, n.funnel.proposal, n.funnel.won, n.funnel.won_30d], [1, 1, 1, 0, 0, 1]);
+  assert.equal(n.funnel.cost_per_win_usd, n.ai_spend_usd.month);
+  const t = dailyText(n, { now });
+  assert.match(t, /Last 7 days: 1 cold email sent, 1 replied, 1 call booked, 0 proposals, 0 wins\. AI cost per win \(30 days\): \$/);
+  // A report without funnel numbers (older callers) still reads well.
+  assert.ok(!/Last 7 days/.test(dailyText({ ...n, funnel: undefined }, { now })));
+});
+
 await check('posting goes to the CRM notify route; a CRM that says not sent is reported, never thrown', async () => {
   const sent = [];
   const client = { get: async () => { throw new Error('no ads'); }, post: async (path, body) => { sent.push([path, body]); return { sent: true }; } };
