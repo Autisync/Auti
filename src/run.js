@@ -125,7 +125,7 @@ async function retention() {
       const a = await autoSendOutreach(db, crmClient());
       // Paused on bounces (src/bounces.js): counts only; the owner switches it back on from the Agents tab.
       if (a.paused) console.log(`outreach autosend: paused itself on bounces (bounced=${a.bounced} held_back=${a.blocked} of sent=${a.window_sent})`);
-      else if (!a.skipped) console.log(`outreach autosend: sent=${a.sent} replied=${a.replied} bad_email=${a.bad_email} failed=${a.failed}`);
+      else if (!a.skipped) console.log(`outreach autosend: sent=${a.sent} replied=${a.replied} bad_email=${a.bad_email} failed=${a.failed}${a.held ? ` held_for_holiday=${a.held}` : ''}`);
     } catch (err) { console.error(`outreach autosend skipped: ${err.message}`); }
   }
 }

@@ -7,6 +7,7 @@
 import { GAP, TOUCHES } from './pipeline.js';
 import { LEAD_SERVICES, decideLead, leadNotes, COUNTRY } from './leads.js';
 import { bounceOf, checkPause, hardBounced } from './bounces.js';
+import { quietDay } from './holidays.js';
 
 const DEFAULT_PER_DAY = 5;
 const MARKETS = ['angola', 'uk', 'portugal', 'namibia'];
@@ -242,6 +243,8 @@ export async function settingOn(db, key) {
 
 const EMAIL = /[\w.+-]+@[\w-]+(\.[\w-]+)+/;
 const PHONE = /\+?\d[\d\s().-]{7,}\d/;
+// EMAIL for Postgres (POSIX classes), so the query can tell which leads have an address.
+const EMAIL_SQL = '[[:alnum:]_.+-]+@[[:alnum:]_-]+(\\.[[:alnum:]_-]+)+';
 
 /**
  * Leads the leads agent found that have a business email go into the CRM as prospects and into the outreach
@@ -254,10 +257,15 @@ export async function leadsToCrm(db, crm, { max = 20, resolver, checkEmail } = {
   if (!(await settingOn(db, 'leads_to_crm'))) return { skipped: 'switched off', added: 0 };
   const { applyCrmChange, AUTI_LEADS } = await import('./crm.js');
   const check = checkEmail || (await import('./emailcheck.js')).checkEmail;
+  // Only leads with an address take one of the max places. Before Dec 2026 the 20 best-scored leads without one
+  // filled every place each night, so newer leads that had an address expired without ever reaching the CRM.
+  const fresh = `status = 'new' AND found_at > now() - interval '14 days'`;
   const rows = (await db.query(
-    `SELECT * FROM lead WHERE status = 'new' AND found_at > now() - interval '14 days' ORDER BY fit DESC, found_at LIMIT $1`, [max])).rows;
+    `SELECT * FROM lead WHERE ${fresh} AND COALESCE(contact_route, '') ~ '${EMAIL_SQL}' ORDER BY fit DESC, found_at LIMIT $1`, [max])).rows;
+  const noEmail = Number((await db.query(
+    `SELECT count(*)::int AS n FROM lead WHERE ${fresh} AND COALESCE(contact_route, '') !~ '${EMAIL_SQL}'`)).rows[0].n);
   const perDay = await outreachPerDay(db);
-  const out = { considered: rows.length, added: 0, no_email: 0, bad_email: 0, refused: 0 };
+  const out = { considered: rows.length + noEmail, added: 0, no_email: noEmail, bad_email: 0, refused: 0 };
   for (const l of rows) {
     const email = String(l.contact_route || '').match(EMAIL)?.[0];
     if (!email) { out.no_email++; continue; }
@@ -326,8 +334,9 @@ export async function repliedSince(crm, crmId, since) {
  * sequence ends as bad_email, with a line in the journal. An address that could not be checked is sent to; one an
  * email already bounced from is not. Bounces first (src/bounces.js): too many since the owner switched it on, or one
  * that says our own mail was held back, and autosend switches itself off before sending anything.
+ * Nor on a public holiday in the lead's market, or from 24 December to 1 January (src/holidays.js): held, not dropped.
  */
-export async function autoSendOutreach(db, crm, { resolver } = {}) {
+export async function autoSendOutreach(db, crm, { resolver, now = new Date() } = {}) {
   if (!(await settingOn(db, 'outreach_autosend'))) return { skipped: 'switched off', sent: 0 };
   const guard = await checkPause(db);
   if (guard.pause) return { skipped: 'paused', paused: true, sent: 0, bounced: guard.bounced, blocked: guard.blocked, window_sent: guard.sent };
@@ -339,14 +348,16 @@ export async function autoSendOutreach(db, crm, { resolver } = {}) {
   const limit = Math.max(0, Math.min(AUTOSEND_MAX, (await outreachPerDay(db)) * TOUCHES) - sentToday);
   if (!limit) return { skipped: 'today\'s outreach already sent', sent: 0 };
   const rows = (await db.query(
-    `SELECT f.id, f.subject, f.body, f.step, c.id AS client_id, c.crm_id, c.name,
+    `SELECT f.id, f.subject, f.body, f.step, c.id AS client_id, c.crm_id, c.name, c.market::text AS market,
             (SELECT min(t.happened_at) FROM client_touchpoint t WHERE t.client_id = c.id) AS first_touch
        FROM follow_up f JOIN clients c ON c.id = f.client_id
       WHERE f.status = 'awaiting_approval' AND f.created_by_agent = 'outreach' AND f.channel = 'email'
         AND c.crm_id IS NOT NULL AND c.status = 'lead' AND c.outreach_ended IS NULL
       ORDER BY f.created_at LIMIT $1`, [limit])).rows;
-  const out = { sent: 0, replied: 0, bad_email: 0, failed: 0 };
+  const out = { sent: 0, replied: 0, bad_email: 0, failed: 0, held: 0 };
   for (const f of rows) {
+    // A public holiday in the lead's market, or 24 December to 1 January: the touch waits for a working day.
+    if (quietDay(f.market, now)) { out.held++; continue; }
     try {
       if (f.first_touch && await repliedSince(crm, f.crm_id, new Date(f.first_touch))) {
         await decideFollowUp(db, { id: f.id, decision: 'replied' });
